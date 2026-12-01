@@ -33,6 +33,8 @@ HOLD_SEC = cfg("HOLD_SEC", 1.0)
 COOLDOWN_SEC = cfg("COOLDOWN_SEC", 2.0)
 MIN_CONF = cfg("MIN_CONF", 0.6)
 WEB_PORT = cfg("WEB_PORT", 5000)
+TOPIC_GESTURE_LIVE = cfg("TOPIC_GESTURE_LIVE", "group8/gesture/live")
+LIVE_INTERVAL_SEC = cfg("LIVE_INTERVAL_SEC", 0.3)
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarks_detector.tflite"
 FRAME_W, FRAME_H = 640, 480
@@ -154,10 +156,11 @@ class Publisher:
             self.client.connect_async(BROKER_HOST, BROKER_PORT, keepalive=30)
         self.client.loop_start()
 
-    def send(self, topic, payload):
-        print(f"[MQTT] {topic} <- {payload}")
+    def send(self, topic, payload, quiet=False, qos=1):
+        if not quiet:
+            print(f"[MQTT] {topic} <- {payload}")
         if self.client:
-            self.client.publish(topic, payload, qos=1)
+            self.client.publish(topic, payload, qos=qos)
 
     def close(self):
         if self.client:
@@ -187,6 +190,7 @@ class GestureNode:
         time.sleep(1)
         print(f"[相機] 已啟動，開啟 http://<樹莓派IP>:{WEB_PORT}，把手放進綠框")
         fps = 0.0
+        last_live = 0.0
         try:
             while self.running:
                 started = time.monotonic()
@@ -202,6 +206,12 @@ class GestureNode:
                 fired = self.debouncer.update(gesture, now)
                 if fired:
                     self.fire(fired, presence)
+                if now - last_live >= LIVE_INTERVAL_SEC:  # 給 LCD 的即時狀態，只顯示不觸發
+                    last_live = now
+                    live_conf = round(presence, 3) if gesture != "NONE" else 0
+                    self.pub.send(TOPIC_GESTURE_LIVE,
+                                  json.dumps({"gesture": gesture, "conf": live_conf}),
+                                  quiet=True, qos=0)
 
                 dt = now - started
                 fps = 0.9 * fps + 0.1 * (1.0 / dt if dt > 0 else 0)
