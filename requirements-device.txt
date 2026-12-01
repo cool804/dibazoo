@@ -1,0 +1,12 @@
+# 成員 B（控制端 device_node.py / display.py）在 Raspberry Pi 4 需要的套件
+# 安裝：
+#   sudo apt install -y python3-gpiozero python3-lgpio libgpiod2 i2c-tools mosquitto mosquitto-clients
+#   sudo raspi-config  → Interface Options → I2C → Enable
+#   pip install -r requirements-device.txt   （Bookworm 請在 venv 內安裝：python3 -m venv --system-site-packages venv）
+paho-mqtt>=1.6
+gpiozero>=2.0
+RPLCD>=1.3
+smbus2>=0.4
+luma.oled>=3.12
+Pillow>=10.1
+adafruit-circuitpython-dht>=4.0
