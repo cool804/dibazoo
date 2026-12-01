@@ -5,7 +5,8 @@ device_node.py — 第八組手勢控制器：控制端（成員 B 負責）
     group8/cmd/led      TOGGLE / OFF（也接受 ON）
     group8/cmd/relay    TOGGLE / OFF（也接受 ON）
     group8/cmd/buzzer   BEEP / BEEP2
-    group8/gesture      {"gesture":"ONE","conf":0.93}  → 更新 LCD；OPEN 時 OLED 顯示溫濕度
+    group8/gesture/live {"gesture":"ONE","conf":0.92}，每 0.3 秒  → 只更新 LCD（即時手勢／Uncertain／Waiting...）
+    group8/gesture      {"gesture":"ONE","conf":0.93}，觸發時   → OPEN 時 OLED 顯示溫濕度
 發佈：
     group8/env          {"temp":25.3,"hum":61.2}，每 10 秒
     group8/status       {"led":"ON","relay":"OFF"}，狀態改變時發佈（retain）
@@ -43,6 +44,7 @@ BROKER_HOST = cfg("BROKER_HOST", "localhost")
 BROKER_PORT = cfg("BROKER_PORT", 1883)
 
 TOPIC_GESTURE = cfg("TOPIC_GESTURE", "group8/gesture")
+TOPIC_GESTURE_LIVE = cfg("TOPIC_GESTURE_LIVE", "group8/gesture/live")
 TOPIC_CMD_LED = cfg("TOPIC_CMD_LED", "group8/cmd/led")
 TOPIC_CMD_RELAY = cfg("TOPIC_CMD_RELAY", "group8/cmd/relay")
 TOPIC_CMD_BUZZER = cfg("TOPIC_CMD_BUZZER", "group8/cmd/buzzer")
@@ -62,6 +64,8 @@ RELAY_ACTIVE_HIGH = cfg("RELAY_ACTIVE_HIGH", True)
 
 ENV_INTERVAL = cfg("ENV_INTERVAL_SEC", 10)  # 秒
 DHT_RETRIES = 5
+# 超過這麼久沒收到 live 訊息（例如辨識端沒在跑），LCD 改回 Waiting...
+LIVE_TIMEOUT = max(3.0, cfg("LIVE_INTERVAL_SEC", 0.3) * 10)
 
 
 # ---------- 溫濕度感測器 ----------
@@ -127,6 +131,8 @@ class DeviceNode:
         self._dht_lock = threading.Lock()
         self._stop = threading.Event()
         self._last_status = None
+        self._last_live = 0.0  # 最後一次收到 live 訊息
+        self._last_lcd = 0.0   # 最後一次用手勢更新 LCD（live 或觸發）
 
         self.client = self._make_client()
         self.client.on_connect = self._on_connect
@@ -136,6 +142,7 @@ class DeviceNode:
         self.client.message_callback_add(TOPIC_CMD_RELAY, self._on_relay)
         self.client.message_callback_add(TOPIC_CMD_BUZZER, self._on_buzzer)
         self.client.message_callback_add(TOPIC_GESTURE, self._on_gesture)
+        self.client.message_callback_add(TOPIC_GESTURE_LIVE, self._on_gesture_live)
         self.client.reconnect_delay_set(min_delay=1, max_delay=10)
 
     @staticmethod
@@ -155,6 +162,7 @@ class DeviceNode:
         # 每次（重新）連線都要重新訂閱
         for t in (TOPIC_CMD_LED, TOPIC_CMD_RELAY, TOPIC_CMD_BUZZER, TOPIC_GESTURE):
             client.subscribe(t, qos=1)
+        client.subscribe(TOPIC_GESTURE_LIVE, qos=0)  # 每 0.3 秒一筆，掉一筆沒關係
         self._last_status = None
         self.publish_status()
 
@@ -199,20 +207,44 @@ class DeviceNode:
         # background=True：不卡住 MQTT 執行緒
         self.buzzer.beep(on_time=0.12, off_time=0.12, n=n, background=True)
 
-    def _on_gesture(self, client, userdata, msg):
+    @staticmethod
+    def _parse_gesture(msg):
+        """解析 {"gesture":"ONE","conf":0.93}；格式錯誤回傳 None。"""
         try:
             data = json.loads(msg.payload.decode("utf-8"))
             gesture = str(data.get("gesture", "NONE")).upper()
             conf = data.get("conf")
             conf = float(conf) if conf is not None else None
-        except (ValueError, AttributeError) as e:
-            print(f"[gesture] 格式錯誤 {msg.payload!r}：{e}")
+            return gesture, conf
+        except (ValueError, TypeError, AttributeError) as e:
+            print(f"[gesture] 格式錯誤 {msg.topic} {msg.payload!r}：{e}")
+            return None
+
+    def _on_gesture_live(self, client, userdata, msg):
+        """即時辨識結果：只更新 LCD，不觸發任何動作。"""
+        parsed = self._parse_gesture(msg)
+        if parsed is None:
             return
-        self.display.show_gesture(gesture, conf)
+        self._last_live = self._last_lcd = time.monotonic()
+        self.display.show_gesture(*parsed)
+
+    def _on_gesture(self, client, userdata, msg):
+        """手勢觸發（維持 1 秒後才送）。"""
+        parsed = self._parse_gesture(msg)
+        if parsed is None:
+            return
+        gesture, conf = parsed
+        if not self._live_active():
+            # 辨識端還沒送 live 時，至少用觸發結果更新 LCD
+            self._last_lcd = time.monotonic()
+            self.display.show_gesture(gesture, conf)
         if gesture == "OPEN" and (conf is None or conf >= CONF_THRESHOLD):
             # 張開：在 OLED 顯示目前溫濕度（另開執行緒讀，不卡 MQTT）
             self.display.show_env_big()
             threading.Thread(target=self.read_and_publish_env, daemon=True).start()
+
+    def _live_active(self):
+        return time.monotonic() - self._last_live < LIVE_TIMEOUT
 
     # ----- 發佈 -----
     def publish_status(self):
@@ -262,6 +294,8 @@ class DeviceNode:
         try:
             while not self._stop.is_set():
                 self._stop.wait(1)
+                if time.monotonic() - self._last_lcd > LIVE_TIMEOUT:
+                    self.display.show_gesture("NONE")  # 收不到即時結果就顯示 Waiting...
         finally:
             self.shutdown()
 
