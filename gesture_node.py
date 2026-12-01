@@ -35,6 +35,9 @@ MIN_CONF = cfg("MIN_CONF", 0.6)
 WEB_PORT = cfg("WEB_PORT", 5000)
 TOPIC_GESTURE_LIVE = cfg("TOPIC_GESTURE_LIVE", "group8/gesture/live")
 LIVE_INTERVAL_SEC = cfg("LIVE_INTERVAL_SEC", 0.3)
+TOPIC_CMD_SLIDE = cfg("TOPIC_CMD_SLIDE", "group8/cmd/slide")   # 筆電的 slide_controller.py 訂閱
+TOPIC_MODE = cfg("TOPIC_MODE", "group8/mode")                  # {"mode":"DEVICE"|"SLIDE"}，retain
+MODE_HOLD_SEC = cfg("MODE_HOLD_SEC", 3.0)                       # 握拳維持幾秒切換模式
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarks_detector.tflite"
 FRAME_W, FRAME_H = 640, 480
@@ -48,6 +51,12 @@ ACTIONS = cfg("GESTURE_ACTIONS", {
     "TWO": [(TOPIC_CMD_RELAY, "TOGGLE"), (TOPIC_CMD_BUZZER, "BEEP")],
     "OPEN": [(TOPIC_CMD_BUZZER, "BEEP")],
     "FIST": [(TOPIC_CMD_LED, "OFF"), (TOPIC_CMD_RELAY, "OFF"), (TOPIC_CMD_BUZZER, "BEEP2")],
+})
+
+# 簡報模式下的手勢 → 指令（握拳維持 MODE_HOLD_SEC 秒在兩種模式間切換）
+SLIDE_ACTIONS = cfg("SLIDE_ACTIONS", {
+    "ONE": [(TOPIC_CMD_SLIDE, "NEXT")],
+    "TWO": [(TOPIC_CMD_SLIDE, "PREV")],
 })
 
 WRIST = 0
@@ -105,6 +114,33 @@ class Debouncer:
         return min(1.0, (now - self.since) / self.hold)
 
 
+class ModeSwitch:
+    """握拳維持 hold 秒：控制硬體模式（DEVICE）⇄ 簡報模式（SLIDE）。
+    握拳中偶爾一兩格沒辨識到（< grace 秒）不會重新計時；同一次握拳只切換一次。"""
+
+    def __init__(self, hold=MODE_HOLD_SEC, grace=0.3):
+        self.hold, self.grace = hold, grace
+        self.mode, self.since, self.last_fist, self.done = "DEVICE", None, -1e9, False
+
+    def update(self, gesture, now):
+        if gesture == "FIST":
+            if self.since is None:
+                self.since = now
+            self.last_fist = now
+            if not self.done and now - self.since >= self.hold:
+                self.done = True
+                self.mode = "SLIDE" if self.mode == "DEVICE" else "DEVICE"
+                return self.mode
+        elif now - self.last_fist > self.grace:
+            self.since, self.done = None, False
+        return None
+
+    def progress(self, now):
+        if self.since is None or self.done:
+            return 0.0
+        return min(1.0, (now - self.since) / self.hold)
+
+
 # ---------------- 關鍵點模型（LiteRT） ----------------
 def to_prob(v):
     """模型輸出若是原始分數就轉成 0~1，已經是機率就不變。"""
@@ -156,11 +192,11 @@ class Publisher:
             self.client.connect_async(BROKER_HOST, BROKER_PORT, keepalive=30)
         self.client.loop_start()
 
-    def send(self, topic, payload, quiet=False, qos=1):
+    def send(self, topic, payload, quiet=False, qos=1, retain=False):
         if not quiet:
             print(f"[MQTT] {topic} <- {payload}")
         if self.client:
-            self.client.publish(topic, payload, qos=qos)
+            self.client.publish(topic, payload, qos=qos, retain=retain)
 
     def close(self):
         if self.client:
@@ -173,6 +209,7 @@ class GestureNode:
     def __init__(self, use_mqtt):
         self.pub = Publisher(use_mqtt)
         self.debouncer = Debouncer()
+        self.mode = ModeSwitch()
         self.lock = threading.Lock()
         self.jpeg = None
         self.running = True
@@ -203,6 +240,9 @@ class GestureNode:
 
                 gesture = classify(points)
                 now = time.monotonic()
+                switched = self.mode.update(gesture, now)
+                if switched:
+                    self.on_mode(switched)
                 fired = self.debouncer.update(gesture, now)
                 if fired:
                     self.fire(fired, presence)
@@ -210,23 +250,31 @@ class GestureNode:
                     last_live = now
                     live_conf = round(presence, 3) if gesture != "NONE" else 0
                     self.pub.send(TOPIC_GESTURE_LIVE,
-                                  json.dumps({"gesture": gesture, "conf": live_conf}),
+                                  json.dumps({"gesture": gesture, "conf": live_conf, "mode": self.mode.mode}),
                                   quiet=True, qos=0)
 
                 dt = now - started
                 fps = 0.9 * fps + 0.1 * (1.0 / dt if dt > 0 else 0)
                 times = ((t_cam - started) * 1000, (t_model - t_cam) * 1000)
-                self.draw(frame, points, gesture, presence, fps, self.debouncer.progress(now), fired, times)
+                self.draw(frame, points, gesture, presence, fps, self.debouncer.progress(now), fired, times,
+                          self.mode.mode, self.mode.progress(now))
         finally:
             camera.stop()
             camera.close()
 
     def fire(self, gesture, conf):
-        self.pub.send(TOPIC_GESTURE, json.dumps({"gesture": gesture, "conf": round(conf, 3), "ts": round(time.time(), 3)}))
-        for topic, cmd in ACTIONS.get(gesture, []):
+        mode = self.mode.mode
+        self.pub.send(TOPIC_GESTURE, json.dumps({"gesture": gesture, "conf": round(conf, 3), "mode": mode,
+                                                 "ts": round(time.time(), 3)}))
+        for topic, cmd in (SLIDE_ACTIONS if mode == "SLIDE" else ACTIONS).get(gesture, []):
             self.pub.send(topic, cmd)
 
-    def draw(self, frame, points, gesture, conf, fps, progress, fired, times):
+    def on_mode(self, mode):
+        print(f"[模式] 切換為 {'簡報模式 SLIDE（ONE=下一頁、TWO=上一頁）' if mode == 'SLIDE' else '控制硬體 DEVICE'}")
+        self.pub.send(TOPIC_MODE, json.dumps({"mode": mode}), retain=True)
+        self.pub.send(TOPIC_CMD_BUZZER, "BEEP" if mode == "SLIDE" else "BEEP2")
+
+    def draw(self, frame, points, gesture, conf, fps, progress, fired, times, mode="DEVICE", mode_progress=0.0):
         cv2.rectangle(frame, (ROI_X, ROI_Y), (ROI_X + ROI, ROI_Y + ROI), (0, 255, 0), 2)
         if points:
             for x, y in points:
@@ -236,6 +284,11 @@ class GestureNode:
         cv2.putText(frame, f"{fps:.1f} FPS  cam {times[0]:.0f}ms  model {times[1]:.0f}ms", (15, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
         cv2.rectangle(frame, (420, 20), (620, 35), (255, 255, 255), 1)
         cv2.rectangle(frame, (420, 20), (420 + int(200 * progress), 35), (0, 255, 0), -1)
+        mode_color = (255, 120, 0) if mode == "SLIDE" else (200, 200, 200)
+        cv2.putText(frame, f"MODE: {mode}", (15, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, mode_color, 2)
+        if mode_progress > 0:
+            cv2.rectangle(frame, (420, 45), (620, 55), (255, 120, 0), 1)
+            cv2.rectangle(frame, (420, 45), (420 + int(200 * mode_progress), 55), (255, 120, 0), -1)
         if fired:
             cv2.putText(frame, f"SENT: {fired}", (420, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
         ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
@@ -268,7 +321,8 @@ def main():
         return ("<html><head><meta charset='utf-8'><title>Group 8 Gesture</title></head>"
                 "<body style='background:#111;color:#eee;text-align:center;font-family:sans-serif'>"
                 "<h2>第八組 手勢辨識</h2><img src='/video' style='width:640px;max-width:100%'>"
-                "<p>手放進綠框、掌心朝鏡頭；右上進度條滿了才會送出指令</p></body></html>")
+                "<p>手放進綠框、掌心朝鏡頭；右上進度條滿了才會送出指令</p>"
+                "<p>握拳維持 3 秒切換「控制硬體／簡報」模式；簡報模式下 ONE＝下一頁、TWO＝上一頁</p></body></html>")
 
     @app.route("/video")
     def video():
