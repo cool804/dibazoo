@@ -1,0 +1,275 @@
+"""第八組 手勢控制器：辨識端（成員 A）— LiteRT 版
+Pi 相機 → 綠框裁切 → 手部關鍵點模型（LiteRT）→ 數手指判斷手勢 → 防誤觸 → MQTT
+網頁預覽：http://<樹莓派IP>:5000
+用法：python gesture_node.py [--no-mqtt]
+"""
+import argparse
+import json
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from flask import Flask, Response
+
+try:
+    import config as _cfg
+except ImportError:
+    _cfg = None
+
+
+def cfg(name, default):
+    return getattr(_cfg, name, default) if _cfg else default
+
+
+BROKER_HOST = cfg("BROKER_HOST", "localhost")
+BROKER_PORT = cfg("BROKER_PORT", 1883)
+TOPIC_GESTURE = cfg("TOPIC_GESTURE", "group8/gesture")
+TOPIC_CMD_LED = cfg("TOPIC_CMD_LED", "group8/cmd/led")
+TOPIC_CMD_RELAY = cfg("TOPIC_CMD_RELAY", "group8/cmd/relay")
+TOPIC_CMD_BUZZER = cfg("TOPIC_CMD_BUZZER", "group8/cmd/buzzer")
+HOLD_SEC = cfg("HOLD_SEC", 1.0)
+COOLDOWN_SEC = cfg("COOLDOWN_SEC", 2.0)
+MIN_CONF = cfg("MIN_CONF", 0.6)
+WEB_PORT = cfg("WEB_PORT", 5000)
+
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarks_detector.tflite"
+FRAME_W, FRAME_H = 640, 480
+ROI = 360                                  # 綠框邊長（像素），手要放在框內
+ROI_X, ROI_Y = (FRAME_W - ROI) // 2, (FRAME_H - ROI) // 2
+INPUT = 224                                # 模型輸入大小
+
+# 手勢 → 要發出的指令 [(主題, 內容), ...]；C 的 config.py 有 GESTURE_ACTIONS 時以它為準
+ACTIONS = cfg("GESTURE_ACTIONS", {
+    "ONE": [(TOPIC_CMD_LED, "TOGGLE"), (TOPIC_CMD_BUZZER, "BEEP")],
+    "TWO": [(TOPIC_CMD_RELAY, "TOGGLE"), (TOPIC_CMD_BUZZER, "BEEP")],
+    "OPEN": [(TOPIC_CMD_BUZZER, "BEEP")],
+    "FIST": [(TOPIC_CMD_LED, "OFF"), (TOPIC_CMD_RELAY, "OFF"), (TOPIC_CMD_BUZZER, "BEEP2")],
+})
+
+WRIST = 0
+FINGERS = {"index": (8, 6), "middle": (12, 10), "ring": (16, 14), "pinky": (20, 18)}
+
+
+# ---------------- 手勢判斷 ----------------
+def extended_fingers(points):
+    wx, wy = points[WRIST]
+    up = set()
+    for name, (tip, pip) in FINGERS.items():
+        d_tip = np.hypot(points[tip][0] - wx, points[tip][1] - wy)
+        d_pip = np.hypot(points[pip][0] - wx, points[pip][1] - wy)
+        if d_tip > d_pip * 1.15:
+            up.add(name)
+    return up
+
+
+def classify(points):
+    if points is None:
+        return "NONE"
+    up = extended_fingers(points)
+    if up == set():
+        return "FIST"
+    if up == {"index"}:
+        return "ONE"
+    if up == {"index", "middle"}:
+        return "TWO"
+    if up == {"index", "middle", "ring", "pinky"}:
+        return "OPEN"
+    return "NONE"
+
+
+class Debouncer:
+    """維持 hold 秒才觸發；觸發後冷卻 cooldown 秒；同一手勢要先換成別的才會再觸發。"""
+
+    def __init__(self, hold=HOLD_SEC, cooldown=COOLDOWN_SEC):
+        self.hold, self.cooldown = hold, cooldown
+        self.current, self.since, self.last_fire, self.armed = "NONE", 0.0, -1e9, True
+
+    def update(self, gesture, now):
+        if gesture != self.current:
+            self.current, self.since, self.armed = gesture, now, True
+            return None
+        if gesture == "NONE" or not self.armed:
+            return None
+        if now - self.since >= self.hold and now - self.last_fire >= self.cooldown:
+            self.last_fire, self.armed = now, False
+            return gesture
+        return None
+
+    def progress(self, now):
+        if self.current == "NONE" or not self.armed:
+            return 0.0
+        return min(1.0, (now - self.since) / self.hold)
+
+
+# ---------------- 關鍵點模型（LiteRT） ----------------
+def to_prob(v):
+    """模型輸出若是原始分數就轉成 0~1，已經是機率就不變。"""
+    v = float(v)
+    return v if 0.0 <= v <= 1.0 else 1.0 / (1.0 + np.exp(-v))
+
+
+class HandModel:
+    def __init__(self, path):
+        from ai_edge_litert.interpreter import Interpreter
+
+        if not path.exists():
+            raise SystemExit(f"找不到模型 {path}，請先把 hand_landmarker.task 解壓縮到 models/")
+        self.it = Interpreter(model_path=str(path), num_threads=4)
+        self.it.allocate_tensors()
+        self.inp = self.it.get_input_details()[0]["index"]
+        out = {d["name"]: d["index"] for d in self.it.get_output_details()}
+        self.out_landmarks = out["Identity"]
+        self.out_presence = out["Identity_1"]
+
+    def predict(self, roi_bgr):
+        """回傳 (21 個在 ROI 像素座標的 (x, y), 有手的機率)。"""
+        img = cv2.resize(roi_bgr, (INPUT, INPUT))
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        self.it.set_tensor(self.inp, img[None, ...])
+        self.it.invoke()
+        lm = self.it.get_tensor(self.out_landmarks).reshape(21, 3)
+        presence = to_prob(self.it.get_tensor(self.out_presence).ravel()[0])
+        scale = roi_bgr.shape[0] / INPUT
+        return [(x * scale, y * scale) for x, y, _ in lm], presence
+
+
+# ---------------- MQTT ----------------
+class Publisher:
+    def __init__(self, enabled):
+        self.client = None
+        if not enabled:
+            print("[MQTT] 已停用（--no-mqtt）")
+            return
+        import paho.mqtt.client as mqtt
+
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="group8-gesture")
+        self.client.on_connect = lambda c, u, f, rc, p: print(f"[MQTT] 已連線 {BROKER_HOST}:{BROKER_PORT}（{rc}）")
+        self.client.reconnect_delay_set(1, 10)
+        try:
+            self.client.connect(BROKER_HOST, BROKER_PORT, keepalive=30)
+        except OSError as e:
+            print(f"[MQTT] 連不上 {BROKER_HOST}:{BROKER_PORT}：{e}（會自動重試）")
+            self.client.connect_async(BROKER_HOST, BROKER_PORT, keepalive=30)
+        self.client.loop_start()
+
+    def send(self, topic, payload):
+        print(f"[MQTT] {topic} <- {payload}")
+        if self.client:
+            self.client.publish(topic, payload, qos=1)
+
+    def close(self):
+        if self.client:
+            self.client.loop_stop()
+            self.client.disconnect()
+
+
+# ---------------- 主流程 ----------------
+class GestureNode:
+    def __init__(self, use_mqtt):
+        self.pub = Publisher(use_mqtt)
+        self.debouncer = Debouncer()
+        self.lock = threading.Lock()
+        self.jpeg = None
+        self.running = True
+
+    def start(self):
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        from picamera2 import Picamera2
+
+        model = HandModel(MODEL_PATH)
+        camera = Picamera2()
+        camera.configure(camera.create_preview_configuration(main={"size": (FRAME_W, FRAME_H), "format": "RGB888"}, queue=False, buffer_count=2))
+        camera.start()
+        time.sleep(1)
+        print(f"[相機] 已啟動，開啟 http://<樹莓派IP>:{WEB_PORT}，把手放進綠框")
+        fps = 0.0
+        try:
+            while self.running:
+                started = time.monotonic()
+                frame = camera.capture_array()
+                t_cam = time.monotonic()
+                roi = frame[ROI_Y:ROI_Y + ROI, ROI_X:ROI_X + ROI]
+                pts, presence = model.predict(roi)
+                t_model = time.monotonic()
+                points = [(x + ROI_X, y + ROI_Y) for x, y in pts] if presence >= MIN_CONF else None
+
+                gesture = classify(points)
+                now = time.monotonic()
+                fired = self.debouncer.update(gesture, now)
+                if fired:
+                    self.fire(fired, presence)
+
+                dt = now - started
+                fps = 0.9 * fps + 0.1 * (1.0 / dt if dt > 0 else 0)
+                times = ((t_cam - started) * 1000, (t_model - t_cam) * 1000)
+                self.draw(frame, points, gesture, presence, fps, self.debouncer.progress(now), fired, times)
+        finally:
+            camera.stop()
+            camera.close()
+
+    def fire(self, gesture, conf):
+        self.pub.send(TOPIC_GESTURE, json.dumps({"gesture": gesture, "conf": round(conf, 3), "ts": round(time.time(), 3)}))
+        for topic, cmd in ACTIONS.get(gesture, []):
+            self.pub.send(topic, cmd)
+
+    def draw(self, frame, points, gesture, conf, fps, progress, fired, times):
+        cv2.rectangle(frame, (ROI_X, ROI_Y), (ROI_X + ROI, ROI_Y + ROI), (0, 255, 0), 2)
+        if points:
+            for x, y in points:
+                cv2.circle(frame, (int(x), int(y)), 4, (0, 0, 255), -1)
+        color = (0, 200, 255) if gesture == "NONE" else (0, 255, 0)
+        cv2.putText(frame, f"{gesture}  hand {conf:.2f}", (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
+        cv2.putText(frame, f"{fps:.1f} FPS  cam {times[0]:.0f}ms  model {times[1]:.0f}ms", (15, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        cv2.rectangle(frame, (420, 20), (620, 35), (255, 255, 255), 1)
+        cv2.rectangle(frame, (420, 20), (420 + int(200 * progress), 35), (0, 255, 0), -1)
+        if fired:
+            cv2.putText(frame, f"SENT: {fired}", (420, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        if ok:
+            with self.lock:
+                self.jpeg = buf.tobytes()
+
+    def frames(self):
+        last = None
+        while True:
+            with self.lock:
+                jpeg = self.jpeg
+            if jpeg and jpeg is not last:
+                last = jpeg
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+            time.sleep(0.1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="第八組 手勢辨識端")
+    parser.add_argument("--no-mqtt", action="store_true", help="不連 MQTT，只看辨識結果")
+    args = parser.parse_args()
+
+    node = GestureNode(use_mqtt=not args.no_mqtt)
+    node.start()
+    app = Flask(__name__)
+
+    @app.route("/")
+    def index():
+        return ("<html><head><meta charset='utf-8'><title>Group 8 Gesture</title></head>"
+                "<body style='background:#111;color:#eee;text-align:center;font-family:sans-serif'>"
+                "<h2>第八組 手勢辨識</h2><img src='/video' style='width:640px;max-width:100%'>"
+                "<p>手放進綠框、掌心朝鏡頭；右上進度條滿了才會送出指令</p></body></html>")
+
+    @app.route("/video")
+    def video():
+        return Response(node.frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+    try:
+        app.run(host="0.0.0.0", port=WEB_PORT, threaded=True, use_reloader=False)
+    finally:
+        node.running = False
+        node.pub.close()
+
+
+if __name__ == "__main__":
+    main()
