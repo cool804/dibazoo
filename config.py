@@ -36,7 +36,7 @@ PIN_DHT22 = 4
 PIN_LED = 17
 PIN_BUZZER = 27
 PIN_RELAY = 22
-RELAY_ACTIVE_HIGH = True   # 待 B 確認繼電器是高或低電位觸發後修改
+RELAY_ACTIVE_HIGH = False  # 2026-12-01 實測：低電位觸發（送高電位時綠燈仍亮）
 
 # ---------- I2C ----------
 I2C_BUS = 1
