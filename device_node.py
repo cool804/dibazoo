@@ -59,8 +59,8 @@ PIN_RELAY = cfg("PIN_RELAY", 22)
 # 繼電器觸發方式以 config.py 的 RELAY_ACTIVE_HIGH 為準：
 #   True  = GPIO 高電位時吸合（高電位觸發）
 #   False = GPIO 低電位時吸合（低電位觸發，SRD-05VDC 模組常見）
-# 請用  python3 hw_test.py relay  實測，再請 C 修改 config.py
-RELAY_ACTIVE_HIGH = cfg("RELAY_ACTIVE_HIGH", True)
+# 實測（2026-12-01）：本組模組為低電位觸發 → False
+RELAY_ACTIVE_HIGH = cfg("RELAY_ACTIVE_HIGH", False)
 
 ENV_INTERVAL = cfg("ENV_INTERVAL_SEC", 10)  # 秒
 DHT_RETRIES = 5
@@ -110,6 +110,52 @@ class DHT22Sensor:
                 pass
 
 
+# ---------- 繼電器 ----------
+class LowTriggerRelay:
+    """低電位觸發的繼電器模組（5V 供電）。
+
+    樹莓派的高電位只有 3.3V，關不掉 5V 供電的低電位觸發模組（實測：送高電位時綠燈仍然亮）。
+    所以「開」= 腳位輸出低電位，「關」= 腳位切成輸入（放開），讓模組自己拉高。
+    介面和 gpiozero.OutputDevice 相同：on() / off() / toggle() / is_active / close()。
+    """
+
+    def __init__(self, pin):
+        from gpiozero import Device
+
+        self._pin = Device.pin_factory.pin(pin)
+        self._active = False
+        self.off()
+
+    def on(self):
+        self._pin.function = "output"
+        self._pin.state = 0
+        self._active = True
+
+    def off(self):
+        self._pin.function = "input"
+        self._pin.pull = "floating"
+        self._active = False
+
+    def toggle(self):
+        self.off() if self._active else self.on()
+
+    @property
+    def is_active(self):
+        return self._active
+
+    def close(self):
+        self.off()
+        self._pin.close()
+
+
+def make_relay(pin, active_high):
+    if active_high:
+        from gpiozero import OutputDevice
+
+        return OutputDevice(pin, active_high=True, initial_value=False)
+    return LowTriggerRelay(pin)
+
+
 # ---------- 控制端主體 ----------
 class DeviceNode:
     def __init__(self, mock=False):
@@ -119,11 +165,11 @@ class DeviceNode:
 
             Device.pin_factory = MockFactory()
 
-        from gpiozero import LED, Buzzer, OutputDevice
+        from gpiozero import LED, Buzzer
 
         self.led = LED(PIN_LED)
         self.buzzer = Buzzer(PIN_BUZZER)
-        self.relay = OutputDevice(PIN_RELAY, active_high=RELAY_ACTIVE_HIGH, initial_value=False)
+        self.relay = make_relay(PIN_RELAY, RELAY_ACTIVE_HIGH)  # LED 先建立，pin_factory 才會就緒
         self.dht = DHT22Sensor(PIN_DHT, mock=mock)
         self.display = Display(mock=mock)
 
