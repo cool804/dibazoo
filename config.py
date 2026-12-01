@@ -12,7 +12,7 @@ TOPIC_CMD_BUZZER = "group8/cmd/buzzer"  # BEEP / BEEP2
 TOPIC_CMD_ALL = "group8/cmd/#"
 TOPIC_ENV = "group8/env"              # 控制端 → 外部  {"temp":25.3,"hum":61.2}，每 10 秒
 TOPIC_STATUS = "group8/status"        # 控制端 → 外部  {"led":"ON","relay":"OFF"}，retain
-
+TOPIC_GESTURE_LIVE = "group8/gesture/live"   # 辨識端 → 顯示，每 0.3 秒，不觸發動作
 # ---------- 手勢名稱（三人統一） ----------
 GESTURES = ["ONE", "TWO", "OPEN", "FIST", "NONE"]
 
@@ -30,7 +30,7 @@ CONF_THRESHOLD = 0.80   # 低於此值 LCD 顯示 Uncertain
 HOLD_SEC = 1.0          # 同一手勢維持多久才觸發
 COOLDOWN_SEC = 2.0      # 觸發後冷卻時間
 ENV_INTERVAL_SEC = 10   # 溫濕度發佈間隔
-
+LIVE_INTERVAL_SEC = 0.3   # live 主題發送間隔
 # ---------- GPIO 腳位（BCM 編號） ----------
 PIN_DHT22 = 4
 PIN_LED = 17
