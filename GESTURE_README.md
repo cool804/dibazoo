@@ -16,6 +16,7 @@
    | `NONE` | 沒有手或其他手勢 | 不送 |
 4. 防誤觸：同一手勢維持 `HOLD_SEC`（1 秒）才觸發，觸發後冷卻 `COOLDOWN_SEC`（2 秒），要換手勢或放下手才會再觸發
 5. 每次觸發都會先發 `group8/gesture`（`{"gesture":"ONE","conf":0.99,"ts":...}`），再發對應的 `group8/cmd/*`
+6. 給 LCD 的即時狀態：不管有沒有觸發，每 `LIVE_INTERVAL_SEC`（0.3 秒）發一次 `group8/gesture/live`（`{"gesture":"ONE","conf":0.92}`，沒手時 `{"gesture":"NONE","conf":0}`）。只負責顯示，控制端不要訂閱它來做動作
 
 為什麼不用 `mediapipe` 套件：PyPI 上的 aarch64 版本用到 Pi 4 CPU 沒有的 AES 指令，執行時會 `Illegal instruction`。
 NCS2 加速棒也不需要：OpenVINO 2022.3 讀不了 TFLite，而且 CPU 已經有約 18 FPS。
@@ -37,7 +38,10 @@ bash setup_gesture.sh                         # 第一次：裝套件、下載�
 
 優先讀取 `config.py`（成員 C 維護），沒有的欄位用程式內預設值：
 `BROKER_HOST`、`BROKER_PORT`、`TOPIC_GESTURE`、`TOPIC_CMD_LED`、`TOPIC_CMD_RELAY`、`TOPIC_CMD_BUZZER`、
+`TOPIC_GESTURE_LIVE`、`LIVE_INTERVAL_SEC`、
 `HOLD_SEC`、`COOLDOWN_SEC`、`MIN_CONF`、`WEB_PORT`、`GESTURE_ACTIONS`（手勢 → `[(主題, 內容), ...]`）
+
+註：`conf` 是模型判斷「畫面裡有手」的機率。低於 `MIN_CONF`（0.6）就當作沒手、送 `NONE`，所以 LCD 只有在 0.6～0.8 之間才會顯示 Uncertain。
 
 ## 測試紀錄（成員 A 的樹莓派，2026-12-01）
 
