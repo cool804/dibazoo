@@ -31,7 +31,7 @@ def cfg(name, default):
 
 LCD_ADDR = cfg("LCD_ADDR", 0x27)
 OLED_ADDR = cfg("OLED_ADDR", 0x3C)
-I2C_PORT = cfg("I2C_PORT", 1)
+I2C_PORT = cfg("I2C_BUS", 1)
 CONF_THRESHOLD = cfg("CONF_THRESHOLD", 0.8)
 OPEN_VIEW_SECONDS = cfg("OPEN_VIEW_SECONDS", 5)
 

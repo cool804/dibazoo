@@ -49,15 +49,18 @@ TOPIC_CMD_BUZZER = cfg("TOPIC_CMD_BUZZER", "group8/cmd/buzzer")
 TOPIC_ENV = cfg("TOPIC_ENV", "group8/env")
 TOPIC_STATUS = cfg("TOPIC_STATUS", "group8/status")
 
-PIN_DHT = cfg("PIN_DHT", 4)
+PIN_DHT = cfg("PIN_DHT22", 4)
 PIN_LED = cfg("PIN_LED", 17)
 PIN_BUZZER = cfg("PIN_BUZZER", 27)
 PIN_RELAY = cfg("PIN_RELAY", 22)
 
-# SRD-05VDC 繼電器模組常見為「低電位觸發」→ False；實測後若是高電位觸發改成 True
-RELAY_ACTIVE_HIGH = cfg("RELAY_ACTIVE_HIGH", False)
+# 繼電器觸發方式以 config.py 的 RELAY_ACTIVE_HIGH 為準：
+#   True  = GPIO 高電位時吸合（高電位觸發）
+#   False = GPIO 低電位時吸合（低電位觸發，SRD-05VDC 模組常見）
+# 請用  python3 hw_test.py relay  實測，再請 C 修改 config.py
+RELAY_ACTIVE_HIGH = cfg("RELAY_ACTIVE_HIGH", True)
 
-ENV_INTERVAL = cfg("ENV_INTERVAL", 10)  # 秒
+ENV_INTERVAL = cfg("ENV_INTERVAL_SEC", 10)  # 秒
 DHT_RETRIES = 5
 
 
