@@ -38,10 +38,35 @@ bash setup_gesture.sh                         # 第一次：裝套件、下載�
 
 優先讀取 `config.py`（成員 C 維護），沒有的欄位用程式內預設值：
 `BROKER_HOST`、`BROKER_PORT`、`TOPIC_GESTURE`、`TOPIC_CMD_LED`、`TOPIC_CMD_RELAY`、`TOPIC_CMD_BUZZER`、
-`TOPIC_GESTURE_LIVE`、`LIVE_INTERVAL_SEC`、
+`TOPIC_GESTURE_LIVE`、`LIVE_INTERVAL_SEC`、`TOPIC_CMD_SLIDE`、`TOPIC_MODE`、`MODE_HOLD_SEC`、`SLIDE_ACTIONS`、
 `HOLD_SEC`、`COOLDOWN_SEC`、`MIN_CONF`、`WEB_PORT`、`GESTURE_ACTIONS`（手勢 → `[(主題, 內容), ...]`）
 
 註：`conf` 是模型判斷「畫面裡有手」的機率。低於 `MIN_CONF`（0.6）就當作沒手、送 `NONE`，所以 LCD 只有在 0.6～0.8 之間才會顯示 Uncertain。
+
+## 簡報模式（用手勢翻頁）
+
+握拳維持 `MODE_HOLD_SEC`（3 秒）在兩種模式間切換，網頁預覽左上角顯示 `MODE: DEVICE` / `MODE: SLIDE`：
+
+| 模式 | ONE | TWO | OPEN | FIST |
+| --- | --- | --- | --- | --- |
+| DEVICE（開機預設） | LED | 繼電器 | 嗶一聲 | 全關；維持 3 秒 → SLIDE |
+| SLIDE | `group8/cmd/slide NEXT` | `group8/cmd/slide PREV` | 不動作 | 維持 3 秒 → DEVICE |
+
+- 切到 SLIDE 嗶一聲、切回 DEVICE 嗶兩聲；目前模式發佈在 `group8/mode`（retain）
+- 從 DEVICE 握拳時，第 1 秒會先觸發原本的「全關」，第 3 秒才切換
+
+**筆電（播放簡報的那台）**：
+```bash
+pip install paho-mqtt pynput
+python slide_controller.py --host <樹莓派IP>
+```
+收到 NEXT／PREV 就按鍵盤 → ／ ←。簡報要在**播放（全螢幕）模式**且視窗在最前面；Mac 第一次要在「隱私權與安全性 → 輔助使用」允許終端機。
+
+**樹莓派**：Mosquitto 預設只接受本機連線，要讓筆電連進來（筆電與 Pi 要在同一個網路）：
+```bash
+echo -e "listener 1883 0.0.0.0\nallow_anonymous true" | sudo tee /etc/mosquitto/conf.d/lan.conf
+sudo systemctl restart mosquitto
+```
 
 ## 測試紀錄（成員 A 的樹莓派，2026-12-01）
 
