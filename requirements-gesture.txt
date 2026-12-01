@@ -1,0 +1,9 @@
+# 成員 A（辨識端 gesture_node.py）在 Raspberry Pi 4（Debian 13 / Python 3.13）需要的套件
+# 安裝（請先執行 setup_gesture.sh，它會建立 venv、安裝套件並下載模型）：
+#   python3 -m venv --system-site-packages .venv-a
+#   .venv-a/bin/python -c "import numpy; open('.venv-a/constraints.txt','w').write('numpy=='+numpy.__version__)"
+#   .venv-a/bin/pip install --only-binary=:all: -c .venv-a/constraints.txt -r requirements-gesture.txt
+# 系統套件（apt）：python3-picamera2 python3-opencv python3-flask python3-numpy mosquitto mosquitto-clients
+# 注意：不要安裝 mediapipe，它的 aarch64 版本在 Pi 4 上執行會出現 Illegal instruction
+ai-edge-litert==2.3.0
+paho-mqtt>=2.0
