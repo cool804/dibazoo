@@ -162,7 +162,7 @@ class Pointer:
         x, y = norm(tip[0], ROI_X), norm(tip[1], ROI_Y)
         if not self.mirror:          # 相機沒鏡像：使用者往自己的左邊指，畫面上是往右
             x = 1.0 - x
-        return round(x, 4), round(y, 4)
+        return round(float(x), 4), round(float(y), 4)   # 模型輸出是 numpy float32，要轉成一般小數才能轉 JSON
 
     def update(self, points, gesture, now):
         if gesture == "ONE" and points:
