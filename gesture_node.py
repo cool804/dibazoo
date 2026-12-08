@@ -42,7 +42,7 @@ POINTER_MIRROR = cfg("POINTER_MIRROR", False)    # 雷射筆左右相反時改�
 TOPIC_POINTER = cfg("TOPIC_POINTER", "group8/pointer")  # 雷射筆：{"x":0~1,"y":0~1} 或 {"hide":true}
 POINTER_INTERVAL_SEC = cfg("POINTER_INTERVAL_SEC", 0.05)  # 每一格都送（約每秒 18 次）
 POINTER_X_RANGE = cfg("POINTER_X_RANGE", (0.12, 0.88))  # 指尖在綠框左右的這段範圍 → 螢幕最左到最右
-POINTER_Y_RANGE = cfg("POINTER_Y_RANGE", (0.08, 0.55))  # 只用綠框上半部 → 螢幕最上到最下（手往下伸會跑出綠框、偵測不到）
+POINTER_Y_RANGE = cfg("POINTER_Y_RANGE", (0.10, 0.40))  # 只用綠框上半部、範圍小＝上下靈敏 → 螢幕最上到最下（手往下伸會跑出綠框、偵測不到）
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarks_detector.tflite"
 FRAME_W, FRAME_H = 640, 480
