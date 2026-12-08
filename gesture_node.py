@@ -7,6 +7,7 @@ import argparse
 import json
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -38,6 +39,11 @@ LIVE_INTERVAL_SEC = cfg("LIVE_INTERVAL_SEC", 0.3)
 TOPIC_CMD_SLIDE = cfg("TOPIC_CMD_SLIDE", "group8/cmd/slide")   # 筆電的 slide_controller.py 訂閱
 TOPIC_MODE = cfg("TOPIC_MODE", "group8/mode")                  # {"mode":"DEVICE"|"SLIDE"}，retain
 MODE_HOLD_SEC = cfg("MODE_HOLD_SEC", 3.0)                       # 握拳維持幾秒切換模式
+SWIPE_DIST_PX = cfg("SWIPE_DIST_PX", 110)        # 手掌中心水平移動多少像素算一次揮手（綠框寬 360）
+SWIPE_MAX_SEC = cfg("SWIPE_MAX_SEC", 0.6)        # 要在幾秒內移動完
+SWIPE_COOLDOWN_SEC = cfg("SWIPE_COOLDOWN_SEC", 1.0)
+SWIPE_ARM_SEC = cfg("SWIPE_ARM_SEC", 0.25)       # 張開手掌先停多久才開始偵測（避免把「手伸進畫面」當成揮手）
+SWIPE_MIRROR = cfg("SWIPE_MIRROR", False)        # 實測左右相反時改成 True
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarks_detector.tflite"
 FRAME_W, FRAME_H = 640, 480
@@ -57,7 +63,10 @@ ACTIONS = cfg("GESTURE_ACTIONS", {
 SLIDE_ACTIONS = cfg("SLIDE_ACTIONS", {
     "ONE": [(TOPIC_CMD_SLIDE, "NEXT")],
     "TWO": [(TOPIC_CMD_SLIDE, "PREV")],
+    "SWIPE_LEFT": [(TOPIC_CMD_SLIDE, "NEXT")],    # 往自己的左邊揮＝下一頁（像滑手機）
+    "SWIPE_RIGHT": [(TOPIC_CMD_SLIDE, "PREV")],
 })
+PALM = (0, 5, 9, 13, 17)                          # 手腕＋四指根部，取平均當手掌中心
 
 WRIST = 0
 FINGERS = {"index": (8, 6), "middle": (12, 10), "ring": (16, 14), "pinky": (20, 18)}
@@ -141,6 +150,60 @@ class ModeSwitch:
         return min(1.0, (now - self.since) / self.hold)
 
 
+class SwipeDetector:
+    """左右揮手：張開手掌先停 arm 秒，再在 max_sec 秒內水平移動 dist 像素以上，且大致朝同一方向。
+    回傳使用者自己的方向 "SWIPE_LEFT" / "SWIPE_RIGHT"（相機沒鏡像時，畫面往右＝使用者的左邊）。"""
+
+    def __init__(self, dist=SWIPE_DIST_PX, max_sec=SWIPE_MAX_SEC, cooldown=SWIPE_COOLDOWN_SEC,
+                 arm=SWIPE_ARM_SEC, mirror=SWIPE_MIRROR, gap=0.25):
+        self.dist, self.max_sec, self.cooldown, self.arm, self.mirror, self.gap = dist, max_sec, cooldown, arm, mirror, gap
+        self.hist = deque()
+        self.open_since = None
+        self.last_seen = -1e9
+        self.last_fire = -1e9
+
+    def reset(self):
+        self.hist.clear()
+        self.open_since = None
+
+    def update(self, center, gesture, now):
+        if center is None:
+            if now - self.last_seen > self.gap:      # 手離開太久：重新來
+                self.reset()
+            return None
+        self.last_seen = now
+        if self.open_since is None:
+            if gesture != "OPEN":
+                return None
+            self.open_since = now
+        if now - self.open_since < self.arm:
+            return None
+        self.hist.append((now, center[0], center[1]))
+        while self.hist and now - self.hist[0][0] > self.max_sec:
+            self.hist.popleft()
+        if now - self.last_fire < self.cooldown or len(self.hist) < 3:
+            return None
+        _, x0, y0 = self.hist[0]
+        dx, dy = center[0] - x0, center[1] - y0
+        if abs(dx) < self.dist or abs(dy) > abs(dx) * 0.6:
+            return None
+        xs = [p[1] for p in self.hist]
+        steps = [b - a for a, b in zip(xs, xs[1:])]
+        if sum(1 for st in steps if st * dx > 0) < 0.6 * len(steps):
+            return None
+        self.last_fire = now
+        self.reset()
+        image_right = dx > 0
+        return "SWIPE_LEFT" if image_right != self.mirror else "SWIPE_RIGHT"
+
+    def trail(self):
+        return [(x, y) for _, x, y in self.hist]
+
+
+def palm_center(points):
+    return (sum(points[i][0] for i in PALM) / len(PALM), sum(points[i][1] for i in PALM) / len(PALM))
+
+
 # ---------------- 關鍵點模型（LiteRT） ----------------
 def to_prob(v):
     """模型輸出若是原始分數就轉成 0~1，已經是機率就不變。"""
@@ -210,6 +273,9 @@ class GestureNode:
         self.pub = Publisher(use_mqtt)
         self.debouncer = Debouncer()
         self.mode = ModeSwitch()
+        self.swipe = SwipeDetector()
+        self.swiped = None          # 最近一次揮手（畫面上顯示用）
+        self.swiped_at = -1e9
         self.lock = threading.Lock()
         self.jpeg = None
         self.running = True
@@ -243,6 +309,13 @@ class GestureNode:
                 switched = self.mode.update(gesture, now)
                 if switched:
                     self.on_mode(switched)
+                if self.mode.mode == "SLIDE":
+                    swipe = self.swipe.update(palm_center(points) if points else None, gesture, now)
+                    if swipe:
+                        self.on_swipe(swipe, presence)
+                        self.swiped, self.swiped_at = swipe, now
+                else:
+                    self.swipe.reset()
                 fired = self.debouncer.update(gesture, now)
                 if fired:
                     self.fire(fired, presence)
@@ -269,6 +342,12 @@ class GestureNode:
         for topic, cmd in (SLIDE_ACTIONS if mode == "SLIDE" else ACTIONS).get(gesture, []):
             self.pub.send(topic, cmd)
 
+    def on_swipe(self, swipe, conf):
+        self.pub.send(TOPIC_GESTURE, json.dumps({"gesture": swipe, "conf": round(conf, 3), "mode": "SLIDE",
+                                                 "ts": round(time.time(), 3)}))
+        for topic, cmd in SLIDE_ACTIONS.get(swipe, []):
+            self.pub.send(topic, cmd)
+
     def on_mode(self, mode):
         print(f"[模式] 切換為 {'簡報模式 SLIDE（ONE=下一頁、TWO=上一頁）' if mode == 'SLIDE' else '控制硬體 DEVICE'}")
         self.pub.send(TOPIC_MODE, json.dumps({"mode": mode}), retain=True)
@@ -286,6 +365,13 @@ class GestureNode:
         cv2.rectangle(frame, (420, 20), (420 + int(200 * progress), 35), (0, 255, 0), -1)
         mode_color = (255, 120, 0) if mode == "SLIDE" else (200, 200, 200)
         cv2.putText(frame, f"MODE: {mode}", (15, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, mode_color, 2)
+        if mode == "SLIDE":
+            trail = self.swipe.trail()
+            for (x1, y1), (x2, y2) in zip(trail, trail[1:]):
+                cv2.line(frame, (int(x1), int(y1)), (int(x2), int(y2)), (255, 120, 0), 3)
+            if self.swiped and time.monotonic() - self.swiped_at < 1.0:
+                label = "NEXT" if self.swiped == "SWIPE_LEFT" else "PREV"
+                cv2.putText(frame, label, (240, 250), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 120, 0), 4)
         if mode_progress > 0:
             cv2.rectangle(frame, (420, 45), (620, 55), (255, 120, 0), 1)
             cv2.rectangle(frame, (420, 45), (420 + int(200 * mode_progress), 55), (255, 120, 0), -1)
@@ -322,7 +408,7 @@ def main():
                 "<body style='background:#111;color:#eee;text-align:center;font-family:sans-serif'>"
                 "<h2>第八組 手勢辨識</h2><img src='/video' style='width:640px;max-width:100%'>"
                 "<p>手放進綠框、掌心朝鏡頭；右上進度條滿了才會送出指令</p>"
-                "<p>握拳維持 3 秒切換「控制硬體／簡報」模式；簡報模式下 ONE＝下一頁、TWO＝上一頁</p></body></html>")
+                "<p>握拳維持 3 秒切換「控制硬體／簡報」模式；簡報模式下 ONE 或往左揮＝下一頁、TWO 或往右揮＝上一頁（張開手掌先停一下再揮）</p></body></html>")
 
     @app.route("/video")
     def video():
