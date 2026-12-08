@@ -41,7 +41,8 @@ MODE_HOLD_SEC = cfg("MODE_HOLD_SEC", 3.0)                       # 握拳維持�
 POINTER_MIRROR = cfg("POINTER_MIRROR", False)    # 雷射筆左右相反時改成 True
 TOPIC_POINTER = cfg("TOPIC_POINTER", "group8/pointer")  # 雷射筆：{"x":0~1,"y":0~1} 或 {"hide":true}
 POINTER_INTERVAL_SEC = cfg("POINTER_INTERVAL_SEC", 0.05)  # 每一格都送（約每秒 18 次）
-POINTER_MARGIN = cfg("POINTER_MARGIN", 0.12)     # 綠框四周各留 12% 不用，手不用伸到邊緣就能指到螢幕角落
+POINTER_X_RANGE = cfg("POINTER_X_RANGE", (0.12, 0.88))  # 指尖在綠框左右的這段範圍 → 螢幕最左到最右
+POINTER_Y_RANGE = cfg("POINTER_Y_RANGE", (0.08, 0.55))  # 只用綠框上半部 → 螢幕最上到最下（手往下伸會跑出綠框、偵測不到）
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarks_detector.tflite"
 FRAME_W, FRAME_H = 640, 480
@@ -151,15 +152,16 @@ class Pointer:
 
     TIP = 8
 
-    def __init__(self, interval=POINTER_INTERVAL_SEC, margin=POINTER_MARGIN, mirror=POINTER_MIRROR, grace=0.3):
-        self.interval, self.margin, self.mirror, self.grace = interval, margin, mirror, grace
+    def __init__(self, interval=POINTER_INTERVAL_SEC, x_range=POINTER_X_RANGE, y_range=POINTER_Y_RANGE,
+                 mirror=POINTER_MIRROR, grace=0.3):
+        self.interval, self.x_range, self.y_range, self.mirror, self.grace = interval, x_range, y_range, mirror, grace
         self.active, self.tip, self.last_one, self.last_send = False, None, -1e9, -1e9
 
     def to_screen(self, tip):
-        def norm(v, start):
-            v = ((v - start) / ROI - self.margin) / (1 - 2 * self.margin)
+        def norm(v, start, rng):
+            v = ((v - start) / ROI - rng[0]) / (rng[1] - rng[0])
             return min(1.0, max(0.0, v))
-        x, y = norm(tip[0], ROI_X), norm(tip[1], ROI_Y)
+        x, y = norm(tip[0], ROI_X, self.x_range), norm(tip[1], ROI_Y, self.y_range)
         if not self.mirror:          # 相機沒鏡像：使用者往自己的左邊指，畫面上是往右
             x = 1.0 - x
         return round(float(x), 4), round(float(y), 4)   # 模型輸出是 numpy float32，要轉成一般小數才能轉 JSON
@@ -338,8 +340,9 @@ class GestureNode:
             tx, ty = int(self.pointer.tip[0]), int(self.pointer.tip[1])
             cv2.circle(frame, (tx, ty), 14, (0, 0, 255), -1)
             cv2.circle(frame, (tx, ty), 22, (0, 0, 255), 2)
-            m = int(ROI * POINTER_MARGIN)
-            cv2.rectangle(frame, (ROI_X + m, ROI_Y + m), (ROI_X + ROI - m, ROI_Y + ROI - m), (0, 0, 255), 1)
+            (x0, x1), (y0, y1) = POINTER_X_RANGE, POINTER_Y_RANGE   # 紅框＝指尖的有效範圍（對應整個螢幕）
+            cv2.rectangle(frame, (ROI_X + int(ROI * x0), ROI_Y + int(ROI * y0)),
+                          (ROI_X + int(ROI * x1), ROI_Y + int(ROI * y1)), (0, 0, 255), 1)
         if mode_progress > 0:
             cv2.rectangle(frame, (420, 45), (620, 55), (255, 120, 0), 1)
             cv2.rectangle(frame, (420, 45), (420 + int(200 * mode_progress), 55), (255, 120, 0), -1)
